@@ -20,11 +20,13 @@ npm start -- compare --catalog samples/catalog.json --file /tmp/books.exchange -
 
 输入是受限的标记格式。一个材料包由若干 `batch` 依次组成，包含来源、批次号、递增版次与日期。每条 `book` 包含书号、语种、版次及份数，正文为书名，允许五种基本实体转义。调拨、点收和撤销尚未点收的部分分别用 `send`、`receive`、`return` 空标记，引用同一书号、语种、目的站和回执号。只在批次完整收尾后更新库存；批次尾前的 `cancel` 记取消回执。原始文字和范围是半开的 UTF-8 字节位置。
 
+同一回执上内容完全相同的 `receive`/`return` 视为同一份确认的重发——即使改用新的批次编号也只入账一次，各行都留下可复查的凭证。与既有确认重叠的报告保留能确认的份额，其余份额记入待复核，不增减库存、在途与站点可发额度。每笔批次收据（`receipts`）同时列出各条调拨与点收的处置（入账、重发或冲突及份额），现场确认后即可取得凭证。
+
 `inspect --partial yes` 保留坏材料之前已经正式收齐的状态和停止原因。通常读入失败会将诊断写到标准错误并返回状态码 2。生成材料与保存证明需要独立的新路径，以防覆盖既有文件。
 
 ## 查看可发范围和收件
 
-所有查询需要 `--catalog` 和 `--file`。`site --id sun` 可查站点未收数量和容量。`tickets` 按站点、来源和回执排序，支持按 `--status` 筛选及用 `--after` 接续。可用 `plan --demand samples/demand.json` 看建议，以输入顺序分配余量；`reconcile --tally samples/tally.json` 按书架材料核对实收。建议和盘点报告是查询，实际变动通过新交换批次记录。
+所有查询需要 `--catalog` 和 `--file`。`site --id sun` 可查站点未收数量和容量。`tickets` 按站点、来源和回执排序，支持按 `--status` 筛选及用 `--after` 接续。可用 `plan --demand samples/demand.json` 看建议，以输入顺序分配余量；`reconcile --tally samples/tally.json` 按书架材料核对实收。建议和盘点报告是查询，实际变动通过新交换批次记录。`disputes` 按来源或书屋列出待复核的冲突份额：每条给出最早的明确凭证与新报告的字节范围，以及该回执当前已确认份数，复核员可据此回读原件。
 
 `book` 可回看当前书名的原文，`ticket` 返回正式调拨和相关动作的原始范围。`certify --selection samples/selection.json --save /tmp/books.proof` 保存供复算的证明，再用 `verify --certificate /tmp/books.proof` 检查所使用的材料及有效的库存与回执。证明的哈希用于检查一致性，证据源和登记仍应由值班员保管。
 

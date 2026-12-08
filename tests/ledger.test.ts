@@ -94,7 +94,6 @@ test("撤回只影响未点收份数，别的书屋不能接管已有回执",asy
   const {catalog}=await samples();
   const first=batch("A",1,book()+move("send","R",5)+move("receive","R",2));
   const cases=[
-    [move("return","R",4),"ticket_balance"],
     [move("receive","R",1,"river"),"ticket_scope"],
     [move("send","R",1),"ticket_exists"],
     [move("receive","unknown",1),"ticket_scope"],
@@ -105,6 +104,105 @@ test("撤回只影响未点收份数，别的书屋不能接管已有回执",asy
   assert.equal(good.tickets()[0].cancelled,3);
   assert.equal(good.tickets()[0].received,2);
   assert.equal(good.occupancy("sun","zh"),2);
+});
+
+test("同一份确认换新批次编号重发只入账一次并各留凭证",async()=>{
+  const {catalog}=await samples();
+  const first=batch("A",1,book()+move("send","R",5));
+  const confirm=batch("B",2,move("receive","R",2));
+  const resend=batch("C",3,move("receive","R",2));
+  const text=first+confirm+resend;
+  const ledger=load(text,catalog);
+  const [ticket]=ledger.tickets();
+  assert.equal(ticket.received,2);
+  assert.deepEqual(ticket.actions.map(row=>[row.kind,row.copies,row.applied,row.parked]),
+    [["receive",2,2,0],["receive",2,0,0]]);
+  const bytes=Buffer.from(text);
+  for(const action of ticket.actions)
+    assert.ok(bytes.subarray(action.bytes.from,action.bytes.to).toString().startsWith("<receive "));
+  assert.notDeepEqual(ticket.actions[0].bytes,ticket.actions[1].bytes);
+  assert.deepEqual(ledger.history().map(row=>row.outcome),["accepted","accepted","accepted"]);
+  assert.equal(ledger.history()[1].entries[0].outcome,"applied");
+  assert.equal(ledger.history()[2].entries[0].outcome,"duplicate");
+  assert.deepEqual(ledger.disputes(),[]);
+});
+
+test("同一批内先后点到同一箱只计一次",async()=>{
+  const {catalog}=await samples();
+  const ledger=load(batch("A",1,book()+move("send","R",5)+move("receive","R",2)+move("receive","R",2)),catalog);
+  const [ticket]=ledger.tickets();
+  assert.equal(ticket.received,2);
+  assert.deepEqual(ticket.actions.map(row=>row.applied),[2,0]);
+  assert.equal(ledger.history()[0].entries.filter(row=>row.outcome==="duplicate").length,1);
+});
+
+test("重叠点收保留可证份额，冲突份额交复核且不放松可发额度",async()=>{
+  const {catalog}=await samples();
+  const first=batch("A",1,book()+move("send","R",5)+move("receive","R",3));
+  const overlap=batch("B",2,move("receive","R",4));
+  const ledger=load(first+overlap,catalog);
+  const [ticket]=ledger.tickets();
+  assert.equal(ticket.received,5);
+  assert.deepEqual(ticket.actions.map(row=>[row.applied,row.parked]),[[3,0],[2,2]]);
+  const [dispute]=ledger.disputes();
+  assert.equal(dispute.kind,"receive");
+  assert.equal(dispute.reported,4);
+  assert.equal(dispute.kept,2);
+  assert.equal(dispute.parked,2);
+  assert.deepEqual(dispute.earliest.bytes,ticket.actions[0].bytes);
+  assert.deepEqual(dispute.report.bytes,ticket.actions[1].bytes);
+  const stock=ledger.books()[0];
+  assert.equal(stock.total-stock.dispatched,2);
+  assert.equal(ledger.occupancy("sun","zh"),5);
+  assert.equal(ledger.history()[1].outcome,"accepted");
+  assert.equal(ledger.history()[1].entries[0].outcome,"conflict");
+});
+
+test("重发的撤回不多退，另一份清单不会多出可发额度",async()=>{
+  const {catalog}=await samples();
+  const first=batch("A",1,book()+move("send","R",5));
+  const back=batch("B",2,move("return","R",2));
+  const again=batch("C",3,move("return","R",2));
+  const ledger=load(first+back+again,catalog);
+  const [ticket]=ledger.tickets();
+  assert.equal(ticket.cancelled,2);
+  assert.deepEqual(ticket.actions.map(row=>row.applied),[2,0]);
+  const stock=ledger.books()[0];
+  assert.equal(stock.dispatched,3);
+  assert.equal(stock.total-stock.dispatched,4);
+  assert.equal(ledger.occupancy("sun","zh"),3);
+  assert.deepEqual(ledger.disputes(),[]);
+});
+
+test("超出未点收份数的撤回保留可证份额并交复核",async()=>{
+  const {catalog}=await samples();
+  const first=batch("A",1,book()+move("send","R",5)+move("receive","R",2));
+  const ledger=load(first+batch("B",2,move("return","R",4)),catalog);
+  const [ticket]=ledger.tickets();
+  assert.equal(ticket.cancelled,3);
+  assert.equal(ticket.received,2);
+  assert.equal(ledger.occupancy("sun","zh"),2);
+  assert.equal(ledger.books()[0].total-ledger.books()[0].dispatched,5);
+  const [dispute]=ledger.disputes();
+  assert.equal(dispute.kind,"return");
+  assert.equal(dispute.kept,3);
+  assert.equal(dispute.parked,1);
+  assert.deepEqual(dispute.earliest.bytes,ticket.actions[0].bytes);
+});
+
+test("打开的箱在重发之间仍可继续登记未确认份数",async()=>{
+  const {catalog}=await samples();
+  const text=batch("A",1,book()+move("send","R",6))
+    +batch("B",2,move("receive","R",2))
+    +batch("C",3,move("receive","R",2))
+    +batch("D",4,move("receive","R",1))
+    +batch("E",5,move("receive","R",1))
+    +batch("F",6,move("receive","R",3));
+  const ledger=load(text,catalog);
+  const [ticket]=ledger.tickets();
+  assert.equal(ticket.received,6);
+  assert.deepEqual(ticket.actions.map(row=>row.applied),[2,0,1,0,3]);
+  assert.deepEqual(ledger.disputes(),[]);
 });
 
 test("取消批次保留正式身份和接收顺序，但不生成库存或回执",async()=>{

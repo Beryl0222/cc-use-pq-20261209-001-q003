@@ -8,6 +8,14 @@ export interface Reference {
   source: string;
   bytes: Bytes;
 }
+/** 回执上的一条点收或撤回凭证。重发的行只留凭证不再入账（applied 为 0），
+ *  与既有确认重叠的行保留可确认份额（applied），其余份额挂起待复核（parked）。 */
+export interface Action extends Reference {
+  kind: "receive" | "return";
+  copies: number;
+  applied: number;
+  parked: number;
+}
 export interface Stock {
   source: string;
   sku: string;
@@ -28,7 +36,29 @@ export interface Ticket {
   cancelled: number;
   received: number;
   proof: Reference;
-  actions: Reference[];
+  actions: Action[];
+}
+/** 待复核的冲突份额：新报告与既有确认重叠，挂起部分不增减库存与站点额度。 */
+export interface Dispute {
+  source: string;
+  ticket: string;
+  site: string;
+  language: string;
+  kind: "receive" | "return";
+  reported: number;
+  kept: number;
+  parked: number;
+  report: Reference;
+  earliest: Reference;
+}
+/** 批次内每条调拨、点收或撤回的处置结果，随批次收据立即给出。 */
+export interface Disposition {
+  ticket: string;
+  kind: "send" | "receive" | "return";
+  copies: number;
+  applied: number;
+  parked: number;
+  outcome: "applied" | "duplicate" | "conflict";
 }
 export interface Receipt {
   source: string;
@@ -37,6 +67,7 @@ export interface Receipt {
   outcome: "accepted" | "duplicate" | "cancelled";
   bytes: Bytes;
   digest: string;
+  entries: Disposition[];
 }
 
 type Data = {
@@ -67,6 +98,8 @@ function ref(batch: Batch, bytes: Bytes): Reference {
 
 class Change {
   readonly delta: Data = {stock:new Map(),tickets:new Map(),quota:new Map()};
+  readonly disputes: Dispute[] = [];
+  readonly dispositions: Disposition[] = [];
   private books = 0;
 
   constructor(private readonly parent: Data, private readonly catalog: Catalog, private readonly batch: Batch) {}
@@ -123,23 +156,41 @@ class Change {
       this.delta.stock.set(sk,{...item,dispatched:item.dispatched+row.copies});
       this.delta.tickets.set(id,{source:this.batch.source,ticket:row.ticket,site:row.site,sku:row.sku,language:row.language,
         total:row.copies,cancelled:0,received:0,proof:reference,actions:[]});
+      this.dispositions.push({ticket:row.ticket,kind:row.kind,copies:row.copies,applied:row.copies,parked:0,outcome:"applied"});
       return;
     }
     requireInput(before && before.site === row.site && before.sku === row.sku && before.language === row.language,
       "ticket_scope",at,"回执和书目、站点或语种不一致");
-    const pending = before.total-before.cancelled-before.received;
-    requireInput(pending >= row.copies,"ticket_balance",at,"处理份数多于尚未点收份数");
     requireInput(before.actions.length < 512,"ticket_history",at,"回执所含明细超过允许数量");
-    const after = {...before,actions:[...before.actions,reference]};
-    if (row.kind === "return") {
-      this.mark(row.site,row.language,-row.copies,at);
-      this.delta.stock.set(sk,{...item,dispatched:item.dispatched-row.copies});
-      after.cancelled += row.copies;
+    const kind = row.kind;
+    if (before.actions.some(action=>action.kind === kind && action.copies === row.copies)) {
+      // 同一份确认的重发（哪怕改用新批次编号）：留下凭证，不再扣减份额
+      this.delta.tickets.set(id,{...before,
+        actions:[...before.actions,{...reference,kind,copies:row.copies,applied:0,parked:0}]});
+      this.dispositions.push({ticket:row.ticket,kind,copies:row.copies,applied:0,parked:0,outcome:"duplicate"});
+      return;
+    }
+    const pending = before.total-before.cancelled-before.received;
+    const kept = Math.min(pending,row.copies);
+    const parked = row.copies-kept;
+    const after = {...before,actions:[...before.actions,{...reference,kind,copies:row.copies,applied:kept,parked}]};
+    if (kind === "return") {
+      this.mark(row.site,row.language,-kept,at);
+      this.delta.stock.set(sk,{...item,dispatched:item.dispatched-kept});
+      after.cancelled += kept;
     } else {
       this.catalog.deliver(this.catalog.source(this.batch.source,at),row.site,row.language,at);
-      after.received += row.copies;
+      after.received += kept;
     }
     this.delta.tickets.set(id,after);
+    if (parked > 0) {
+      // 重叠部分交复核：记录最早的明确凭证与本次新报告，挂起份额不影响库存与额度
+      const earliest = before.actions.find(action=>action.applied>0) ?? before.proof;
+      this.disputes.push({source:this.batch.source,ticket:row.ticket,site:row.site,language:row.language,
+        kind,reported:row.copies,kept,parked,report:reference,earliest});
+    }
+    this.dispositions.push({ticket:row.ticket,kind,copies:row.copies,applied:kept,parked,
+      outcome:parked>0?"conflict":"applied"});
   }
 }
 
@@ -148,6 +199,7 @@ export class Ledger {
   private readonly known = new Map<string,string>();
   private readonly recent = new Map<string,{edition:number;date:string}>();
   private readonly receipts: Receipt[] = [];
+  private readonly disputeList: Dispute[] = [];
 
   constructor(readonly catalog: Catalog) {}
 
@@ -161,6 +213,10 @@ export class Ledger {
 
   history(): Receipt[] {
     return [...this.receipts];
+  }
+
+  disputes(): Dispute[] {
+    return [...this.disputeList];
   }
 
   occupancy(site: string, locale: string): number {
@@ -178,11 +234,12 @@ export class Ledger {
     const previous = this.known.get(key);
     if (previous !== undefined) {
       requireInput(previous === hash,"batch_identity",at,"同一批次编号的内容发生改变");
-      this.receipts.push({source,batch:id,edition,bytes,outcome:"duplicate",digest:hash});
+      this.receipts.push({source,batch:id,edition,bytes,outcome:"duplicate",digest:hash,entries:[]});
       return;
     }
     const recent = this.recent.get(source);
     requireInput(!recent || (recent.edition < edition && recent.date <= date),"batch_order",at,"来源批次版次或日期倒退");
+    let entries: Disposition[] = [];
     if (!transfer.cancelled) {
       const transaction = new Change(this.data,this.catalog,batch);
       for (const row of transfer.entries) {
@@ -197,9 +254,11 @@ export class Ledger {
       for (const [id,row] of stock) this.data.stock.set(id,row);
       for (const [id,row] of tickets) this.data.tickets.set(id,row);
       for (const [id,value] of quota) this.data.quota.set(id,value);
+      this.disputeList.push(...transaction.disputes);
+      entries = transaction.dispositions;
     }
     this.known.set(key,hash);
     this.recent.set(source,{edition,date});
-    this.receipts.push({source,batch:id,edition,bytes,outcome:transfer.cancelled?"cancelled":"accepted",digest:hash});
+    this.receipts.push({source,batch:id,edition,bytes,outcome:transfer.cancelled?"cancelled":"accepted",digest:hash,entries});
   }
 }

@@ -100,6 +100,7 @@ export function reportFingerprint(result: ReadReport): string {
   return createHash("sha256").update(JSON.stringify({
     fault:result.fault, committed:result.committed, consumed:result.consumed,
     history:ledger.history(), books:ledger.books(),tickets:ledger.tickets(),
+    disputes:ledger.disputes(),
   })).digest("hex");
 }
 

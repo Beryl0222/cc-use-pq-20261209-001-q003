@@ -6,7 +6,7 @@ import { InputError, requireInput } from "./markup.js";
 import { format,writeBytes,writeOutput } from "./output.js";
 import { reconcile,tallyFrom } from "./reconcile.js";
 import { chunkWidth, compareReads, readSmall, scanFile } from "./recovery.js";
-import { inspect, inventory,receipts,trace } from "./reports.js";
+import { inspect, inventory, receipts, trace, disputes } from "./reports.js";
 
 import { exportMaterials } from "./writer.js";
 
@@ -24,6 +24,7 @@ const commands={
   site:["id"],
   plan:["demand"],
   reconcile:["tally"],
+  disputes:["source","site"],
   receipts:["source","after","limit"],
   trace:["from","to"],
   book:["source","sku","language"],
@@ -118,6 +119,8 @@ async function execute(command:Command,options:Options) {
       return plan(ledger,readDemands(await readSmall(options.get("demand"),1024*1024)));
     case "reconcile":
       return reconcile(ledger,tallyFrom(await readSmall(options.get("tally"),4*1024*1024)));
+    case "disputes":
+      return disputes(ledger,{source:options.optional("source"),site:options.optional("site")});
     case "receipts":
       return receipts(ledger,{source:options.optional("source"),after:options.number("after",0),limit:options.number("limit",20)});
     case "trace": {

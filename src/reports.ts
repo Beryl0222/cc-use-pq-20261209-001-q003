@@ -109,10 +109,31 @@ export function receipts(ledger: Ledger, options:{after:number;limit:number;sour
   return {page,next:next<all.length?next:null};
 }
 
+/** 待复核的冲突份额，按登记顺序列出；每条附当前已确认份数，供独立复查。 */
+export function disputes(ledger: Ledger, filter:{source?:string;site?:string}) {
+  if(filter.source) ledger.catalog.source(filter.source,0);
+  if(filter.site) requireInput(ledger.catalog.site(filter.site),"site",0,"未登记的书屋");
+  const tickets=new Map(ledger.tickets().map(row=>[row.source+"/"+row.ticket,row]));
+  const rows=[];
+  for(const row of ledger.disputes()) {
+    if(filter.source && row.source!==filter.source) continue;
+    if(filter.site && row.site!==filter.site) continue;
+    const ticket=tickets.get(row.source+"/"+row.ticket);
+    rows.push({...row,confirmed:ticket?ticket.received:0,
+      pending:ticket?ticket.total-ticket.cancelled-ticket.received:0});
+  }
+  return rows;
+}
+
 export function inspect(report:ReadReport) {
   const details=report.ledger.tickets();
   const byStatus={in_transit:0, partial:0,completed:0,withdrawn:0};
   for(const row of details) byStatus[ticketStatus(row)]++;
+  const review={disputes:0,parked:0};
+  for(const row of report.ledger.disputes()) {
+    review.disputes++;
+    review.parked+=row.parked;
+  }
   return {
     fault:report.fault,
     consumed:report.consumed,
@@ -121,5 +142,6 @@ export function inspect(report:ReadReport) {
     fingerprint:report.digest,
     summary:sources(report.ledger),
     reservations:byStatus,
+    review,
   };
 }

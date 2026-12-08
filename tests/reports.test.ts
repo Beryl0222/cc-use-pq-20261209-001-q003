@@ -6,7 +6,7 @@ import { availability,flows,reportWindow } from "../src/flows.js";
 import { certify,currentEvidence,proofList,selectionFor,verify } from "../src/evidence.js";
 import { plan,readDemands,siteReport,statusOption,ticketReport } from "../src/dispatch.js";
 import { compareReads,readSmall,reportFingerprint,scanFile } from "../src/recovery.js";
-import { inspect,inventory,receipts,sources,trace } from "../src/reports.js";
+import { inspect,inventory,receipts,sources,trace,disputes } from "../src/reports.js";
 import { tallyFrom,reconcile } from "../src/reconcile.js";
 import { writeOutput } from "../src/output.js";
 import { batch,book,load,move,place,samples,temp } from "./fixtures.js";
@@ -152,6 +152,41 @@ test("盘点按回执和语种核对多个书架，区分多报、错书屋及�
   assert.throws(()=>tallyFrom({site:"sun",counts:[row,row]}),/重复/);
   assert.equal(reconcile(ledger,tallyFrom({site:"sun",counts:[{...row,language:"km"}]})).totals.language_mismatch,1);
   assert.equal(reconcile(ledger,tallyFrom({site:"sun",counts:[]})).totals.short,1);
+});
+
+test("冲突与确认份数在任意分块、重复读取和截尾后仍可独立复查",async()=>{
+  const {catalog}=await samples();
+  const head=batch("A",1,book()+move("send","R",5)+move("receive","R",3));
+  const clash=batch("B",2,move("receive","R",4));
+  const extra=batch("C",3,move("receive","R",1));
+  const data=head+clash;
+  await temp(async dir=>{
+    const file=await place(dir,"flow",data);
+    const full=await scanFile(file,catalog,7);
+    const [row]=disputes(full.ledger,{});
+    assert.equal(row.parked,2);
+    assert.equal(row.kept,2);
+    assert.equal(row.confirmed,5);
+    assert.equal(row.pending,0);
+    assert.equal(disputes(full.ledger,{site:"sun"}).length,1);
+    assert.deepEqual(disputes(full.ledger,{site:"river"}),[]);
+    assert.equal(disputes(full.ledger,{source:"donor"}).length,1);
+    assert.throws(()=>disputes(full.ledger,{site:"nowhere"}),/未登记/);
+    assert.deepEqual(inspect(full).review,{disputes:1,parked:2});
+    const proofs=await proofList(file,full,[row.earliest,row.report]);
+    assert.ok(proofs[0].raw.startsWith("<receive"));
+    assert.ok(proofs[1].raw.startsWith("<receive"));
+    assert.notEqual(proofs[0].checksum,proofs[1].checksum);
+    assert.equal((await compareReads(file,catalog,[1,17,4096])).match,true);
+    // 最后一个确认标记未收到：截尾后已确认份数与待复核冲突仍然可查
+    const cut=await place(dir,"cut",(data+extra).slice(0,-3));
+    const partial=await scanFile(cut,catalog,9,true);
+    assert.ok(partial.fault);
+    assert.equal(partial.ledger.disputes().length,1);
+    assert.equal(partial.ledger.tickets()[0].received,5);
+    const again=await scanFile(cut,catalog,4096,true);
+    assert.equal(reportFingerprint(partial),reportFingerprint(again));
+  });
 });
 
 test("分来源路线统计、余量说明和连续版次核查各自反映坐标",async()=>{
